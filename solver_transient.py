@@ -17,9 +17,10 @@ Method
 Build order (each step is checked before the next one is added)
     Step 1  integrate(): the BDF call with our settings, and check_one_box(): one box against the
             exact solution.                                                    (done)
-    Step 2  HXTransient: the HX alone settles to the steady hx.py answer.    <- this version
-    Step 3  whole loop: settles to steady_state_solver.solve_steady.
-    Step 4  11/20 rig test, 12:10 to 13:30.
+    Step 2  HXTransient: the HX alone settles to the steady hx.py answer.    (done)
+    Step 3  whole loop: settles to steady_state_solver.solve_steady.          (done)
+    Step 4  runs with typed inputs (manual_boundary, uniform_start); the rig data are used only to
+            validate the result (measured_tc, compare_metrics, plot_rig_comparison).
 """
 
 import time
@@ -267,8 +268,10 @@ class HXTransient:
             b.update(bc(t))
         return self.block_rates(y, b["T_salt_in"], b["m_salt"], b["T_co2_in"], b["m_co2"], b.get("dP_co2", 0.0))
 
-    def block_rates(self, y, T_salt_in, m, T_co2_in, mc, dP=0.0):
-        """dy/dt of the HX boxes (all segments at once). Same equations as block_rates_ref."""
+    def block_rates(self, y, T_salt_in, m, T_co2_in, mc, dP=0.0, full=None):
+        """dy/dt of the HX boxes (all segments at once). Same equations as block_rates_ref.
+        full: None = all segments hold salt; else a bool array per segment. In an empty segment the salt box
+        does not change, and the walls have no salt on them (inner wall <-> sCO2 only, outer wall -> room only)."""
         if not isinstance(self.props, CO2Table):
             return self.block_rates_ref(y, T_salt_in, m, T_co2_in, mc, dP)
         hx, salt, n, dx = self.hx, self.salt, self.n, self.dx
@@ -285,8 +288,12 @@ class HXTransient:
         M_c = rho * hx.A_c * dx
         q_sw, q_wc = G_sw * (Ts - Tw), G_wc * (Tw - Tc)
         q_so, q_sh = self.G_so * (Ts - To), self.U_sh * (To - self.Te)
+        if full is not None:                                  # empty segments: no salt on the walls
+            q_sw, q_so = np.where(full, q_sw, 0.0), np.where(full, q_so, 0.0)
         out = np.empty((n, self.NV))
         out[:, 0] = (m * cp_s * (Ts_up - Ts) - q_sw - q_so) / C_s
+        if full is not None:
+            out[:, 0] = np.where(full, out[:, 0], 0.0)
         out[:, 1] = (q_sw - q_wc) / C_w
         out[:, 2] = (q_so - q_sh) / C_o
         out[:, 3] = (mc * (h_up - hc) + q_wc) / M_c
@@ -455,9 +462,22 @@ class LoopTransient:
     """
 
     def __init__(self, res, salt=None, tank_model=False, tank_loss_W=0.0, co2_table=True, dP_range=1.0e6,
-                 k_ins=None, h_out=10.0):
-        from steady_state_solver import _flow_from_pump
+                 k_ins=None, h_out=10.0, fill_model=False, drain_s=10.0, tape_set_C=None, tape_band_K=10.0,
+                 furnace_set_C=None, furnace_max_W=0.0, furnace_band_K=5.0, tank_UA_W_K=0.0, T_room=None):
+        """fill_model: True = the loop fills from the tank when the pump lifts the salt over the top, and
+        drains back by gravity (in drain_s seconds) when the pump can no longer hold it (see update_fill).
+        tape_set_C: tape heater set temperature [°C] (None = fixed power): full power below
+        tape_set_C - tape_band_K/2, off above tape_set_C + tape_band_K/2, in between in proportion.
+        tank_model=True: the tank is one well-mixed box of salt (its mass follows the filling and draining):
+            M cp dT/dt = m_return cp (T_return - T) + Q_furnace(T) + Q_heater(bc) - tank_loss_W - UA (T - T_room)
+        Q_furnace = furnace_max_W, less as T comes within furnace_band_K of furnace_set_C (proportional).
+        Salt that drains back from the loop mixes into the tank at its own temperature."""
+        from steady_state_solver import _flow_from_pump, _loop_dp
         self._flow_from_pump = _flow_from_pump
+        self._loop_dp = _loop_dp
+        self.fill_model, self.drain_s = bool(fill_model), float(drain_s)
+        self.tape_set = None if tape_set_C is None else float(tape_set_C)
+        self.tape_band = float(tape_band_K)
         self.res, self.loop, self.cells = res, res["loop"], res["cells"]
         self.salt = salt if salt is not None else self.loop.salt
         self.hx = res["hx"]
@@ -492,6 +512,10 @@ class LoopTransient:
                        if tank_model and getattr(self.loop, "tank_salt_volume", None) else None)
         if tank_model and not self.M_tank:
             raise ValueError("tank_model=True needs the tank salt volume (loop.tank_salt_volume).")
+        self.furnace_set = None if furnace_set_C is None else float(furnace_set_C)
+        self.furnace_max, self.furnace_band = float(furnace_max_W), float(furnace_band_K)
+        self.tank_UA = float(tank_UA_W_K)
+        self.T_room = float(T_room) if T_room is not None else float(cells[0]["T_ext"])
         self.bc0 = {"T_tank": self.T_tank0, "hz": self.hz0, "T_co2_in": self.hx.Tc_in if self.hx else None,
                     "m_co2": self.hx.mc if self.hx else None, "dP_co2": 0.0, "Q_heater": 0.0}
         # pipe-cell arrays (vectorised rhs)
@@ -522,6 +546,24 @@ class LoopTransient:
         self.p_up = np.array(up)
         self.ret = prev                                       # salt box returning to the tank
         self.nfev = 0
+        # ---- filling and draining (fill_model) ----
+        self.cV = np.array([c["A"] * c["dx"] for c in cells])                  # salt volume per loop cell [m³]
+        self.cV_end = np.cumsum(self.cV)                                       # volume up to the end of each cell
+        self.z_top = np.array([max(c["z_start"], c["z_end"]) for c in cells])  # highest point of each cell [m]
+        self.z_endc = np.array([c["z_end"] for c in cells])
+        self.x_end = np.array([c["x_end"] for c in cells])
+        self.i_peak = int(np.argmax(self.z_top))                               # highest cell of the loop
+        self.z_peak = float(self.z_top[self.i_peak])
+        self.full = np.ones(len(cells), bool)                                  # salt in each loop cell
+        self.phase = "circulating"
+        self.kf = len(cells) - 1                                               # last full cell (front)
+        self.Vf = float(self.cV_end[-1])                                       # salt volume out in the loop [m³]
+        self.t_drain, self.h_drain0 = 0.0, None
+        self.hx_seg_cell = (self.i_hx[self.hx.seg["cell"]] if self.hxt is not None else None)
+        self.A_pipe = float(cells[self.i_pipe[0]]["A"]) if self.i_pipe.size else 1.0
+        self.M_total = float(self.loop.tank["m"]) if getattr(self.loop, "tank", None) else None
+        if tank_model and self.fill_model and self.M_total is None:
+            raise ValueError("tank_model with fill_model needs the tank salt mass (loop tank inputs).")
 
     def _U_ins(self, Tw):
         """Insulation + air conductance per metre [W/m-K] for all pipe cells (as correlations.insulation_U)."""
@@ -611,8 +653,12 @@ class LoopTransient:
                 T[i] = Ts[seg_cell == j][-1]                  # salt leaving that loop cell
         return T
 
-    def update_flow(self, y, hz, T_tank):
-        """Quasi-steady salt flow [kg/s] at pump speed hz with the current temperatures."""
+    def update_flow(self, y, hz, T_tank, m_typed=None):
+        """Salt flow [kg/s]: the typed value m_typed if given, else the quasi-steady flow at pump speed hz
+        (pump curve + loop losses + buoyancy, with the current temperatures)."""
+        if m_typed is not None:
+            self.m = max(float(m_typed), 0.0)
+            return self.m
         if hz is None:
             return self.m
         if hz <= 0:
@@ -648,19 +694,248 @@ class LoopTransient:
         C_s = salt.rho(Ts) * self.p_A * self.p_dx * cp
         C_w = self.p_wall.rho(Tw) * self.p_wall.cp(Tw) * self.p_Cw
         q_sw = hA * (Ts - Tw)
+        full_p = self.full[self.i_pipe]
+        if not full_p.all():                                  # empty pipe cells: no salt on the wall
+            q_sw = np.where(full_p, q_sw, 0.0)
         dy[s] = (m * cp * (T_up - Ts) - q_sw) / C_s
-        dy[s + 1] = (q_sw + self.p_q - Ue * (Tw - self.p_Te)) / C_w
+        if not full_p.all():
+            dy[s] = np.where(full_p, dy[s], 0.0)
+        dy[s + 1] = (q_sw + self.p_q * self._tape_frac(Tw) - Ue * (Tw - self.p_Te)) / C_w
         # heat exchanger
         if self.hxt is not None:
             a, e = self.slot["hx"]
-            dy[a:e] = self.hxt.block_rates(y[a:e], yy[self.hx_up], m, b["T_co2_in"], b["m_co2"], b.get("dP_co2", 0.0))
+            full_h = self.full[self.hx_seg_cell]
+            dy[a:e] = self.hxt.block_rates(y[a:e], yy[self.hx_up], m, b["T_co2_in"], b["m_co2"], b.get("dP_co2", 0.0),
+                                           full=None if full_h.all() else full_h)
         # tank
         if self.tank_model:
-            Tt = y[self.i_tank]
-            cpt = float(salt.cp(Tt))
-            dy[self.i_tank] = ((m * cpt * (y[self.ret] - Tt) + float(b.get("Q_heater", 0.0)) - self.tank_loss_W)
-                               / (self.M_tank * cpt))
+            dy[self.i_tank] = self._tank_rate(y[self.i_tank], y[self.ret], m, b)
         return dy
+
+    def _tank_mass(self, T_tank):
+        """Salt in the tank [kg]: fixed, or (fill_model) the total salt minus the salt now in the loop."""
+        if self.fill_model and self.M_total is not None:
+            return self.M_total - float(self.salt.rho(T_tank)) * float(self.cV[self.full].sum())
+        return self.M_tank
+
+    def _furnace_W(self, Tt):
+        """Furnace power on the tank [W]: full below the set point, proportional within the band."""
+        if self.furnace_set is None or self.furnace_max <= 0:
+            return 0.0
+        return self.furnace_max * float(np.clip((self.furnace_set + 0.5 * self.furnace_band - Tt)
+                                                / self.furnace_band, 0.0, 1.0))
+
+    def _tank_rate(self, Tt, T_ret, m, b):
+        """dT/dt of the well-mixed tank [K/s]. Salt comes back only when the return line is full."""
+        cpt = float(self.salt.cp(Tt))
+        m_ret = m if (not self.fill_model or self.full[-1]) else 0.0
+        Q = (m_ret * cpt * (T_ret - Tt) + self._furnace_W(Tt) + float(b.get("Q_heater", 0.0) or 0.0)
+             - self.tank_loss_W - self.tank_UA * (Tt - self.T_room))
+        return Q / (max(self._tank_mass(Tt), 1e-6) * cpt)
+
+    def _mix_into_tank(self, y, gone):
+        """Salt of the loop cells 'gone' (just drained) mixes into the well-mixed tank (tank_model)."""
+        if not self.tank_model or not np.any(gone):
+            return
+        Tt = float(y[self.i_tank])
+        rho = float(self.salt.rho(Tt))
+        M_now = self._tank_mass(Tt)                            # after the cells were emptied
+        m_in = rho * self.cV[gone]
+        T_in = np.array([self._salt_of(y, i) for i in np.where(gone)[0]])
+        M_old = M_now - m_in.sum()
+        y[self.i_tank] = (M_old * Tt + float((m_in * T_in).sum())) / max(M_now, 1e-6)
+
+    def _tape_frac(self, Tw):
+        """Fraction of the tape heater power that is on: 1 without a set temperature, else proportional."""
+        if self.tape_set is None:
+            return 1.0
+        return np.clip((self.tape_set + 0.5 * self.tape_band - Tw) / self.tape_band, 0.0, 1.0)
+
+    # ---- filling and draining ----
+    def _z_salt(self, T_tank):
+        """Tank salt surface height [m] for the salt that is now in the loop (tank geometry of loop.py)."""
+        t = self.loop.tank
+        rho = float(self.salt.rho(T_tank))
+        V_tank = max(self.M_total / rho - float(self.cV[self.full].sum()), 0.0)
+        return t["z_bottom"] + self.loop.tank_level(V_tank)
+
+
+    def tank_state(self, T_tank):
+        """Salt in the tank [kg] and its level above the bottom of the dish [m]."""
+        t = self.loop.tank
+        rho = float(self.salt.rho(T_tank))
+        m_tank = self.M_total - rho * float(self.cV[self.full].sum())
+        return m_tank, self._z_salt(T_tank) - t["z_bottom"]
+
+    def start_idle(self, y, T_tank):
+        """Idle start (fill_model): the pump is off and the loop has drained; only the cells below the tank salt
+        surface (the pump column in the tank) hold salt, at the tank temperature. Returns the updated y."""
+        if not self.fill_model:
+            raise ValueError("start_idle needs fill_model=True")
+        self.full[:] = False
+        zs = self._z_salt(T_tank)
+        k = -1
+        for i in range(len(self.cells)):                      # submerged cells, from the pump outlet
+            if self.z_top[i] > zs:
+                break
+            k = i
+        self.full[:k + 1] = True
+        self.kf, self.phase = k, "idle"
+        self.Vf = float(self.cV_end[k]) if k >= 0 else 0.0
+        y = np.asarray(y, float).copy()
+        for i in range(k + 1):
+            self._set_salt(y, i, T_tank)
+        return y
+
+    def _salt_of(self, y, i):
+        """Salt temperature of loop cell i in the state vector (salt leaving the cell)."""
+        if not self.is_hx[i]:
+            return float(y[self.slot[i]])
+        a, _ = self.slot["hx"]
+        segs = np.where(self.hx_seg_cell == i)[0]
+        return float(y[a + segs[-1] * HXTransient.NV])
+
+    def _set_salt(self, y, i, T):
+        """Put salt at temperature T into loop cell i (a pipe cell or all HX segments of that cell)."""
+        if not self.is_hx[i]:
+            y[self.slot[i]] = T
+            return
+        a, _ = self.slot["hx"]
+        for sg in np.where(self.hx_seg_cell == i)[0]:
+            y[a + sg * HXTransient.NV] = T
+
+    def _fill_flow(self, y, N, T_tank, z_front, zs):
+        """Salt flow [kg/s] while the loop is filling: pump head = static head from the tank surface to the
+        front (z_front - zs; after the top the salt falling behind the front helps, as a siphon) plus the
+        flow losses of the full loop, in proportion to the part that is full. 0 if the pump cannot do it."""
+        pump, rho = self.loop.pump, float(self.salt.rho(T_tank))
+        H_st = z_front - zs
+        if float(pump.head(0.0, N)) <= H_st:
+            return 0.0
+        frac = float(self.cV[self.full].sum() / self.cV.sum())
+        T_mid = self.cell_T(y)
+
+        def gap(Q):
+            fr, mn, ex, _, _ = self._loop_dp(self.loop, self.cells, T_mid, rho * Q, T_tank)
+            return float(pump.head(Q, N)) - H_st - frac * (fr.sum() + mn.sum() + ex) / (rho * 9.81)
+
+        Q_hi = 1.5 * pump.Q_end(N=N)
+        if gap(1e-9) <= 0:
+            return 0.0
+        if gap(Q_hi) > 0:
+            return rho * Q_hi
+        from scipy.optimize import brentq
+        return rho * brentq(gap, 1e-9, Q_hi, xtol=1e-9)
+
+    def update_fill(self, y, b, dt):
+        """Fill state and salt flow for the next dt seconds (fill_model). Returns the (updated) state vector.
+        Phases: idle (pump cannot lift the salt) -> lifting (salt column rising in the riser, front below the
+        top) -> filling (front past the top, moving at the flow speed) -> circulating (loop full) ->
+        draining (pump can no longer hold the salt: gravity drains it back in drain_s seconds) -> idle."""
+        T_tank = float(y[self.i_tank]) if self.tank_model else float(b["T_tank"])
+        m_typed = b.get("m_salt")
+        hz = b.get("hz")
+        N = float(self.loop.pump.hz_to_rpm(hz)) if hz is not None and hz > 0 else 0.0
+        zs = self._z_salt(T_tank)
+        n = len(self.cells)
+        y = np.asarray(y, float).copy()
+        if self.phase == "circulating":
+            self.update_flow(y, hz, T_tank, m_typed)
+            if self.m <= 0.0:                                 # pump can no longer hold the salt
+                self.phase, self.t_drain, self.h_drain0 = "draining", 0.0, self.z_peak
+            return y
+        if self.phase == "draining":
+            self.m = 0.0
+            self.t_drain += dt
+            zs_idle_guess = zs
+            h = self.h_drain0 - (self.h_drain0 - zs_idle_guess) * min(self.t_drain / self.drain_s, 1.0)
+            keep = self.z_top <= h + 1e-9
+            k = -1                                            # riser side: contiguous from the pump outlet
+            for i in range(n):
+                if not keep[i] or i > self.i_peak:
+                    break
+                k = i
+            ret_side = np.arange(n) > self.i_peak              # return side: drains out of the return outlet,
+            before = self.full.copy()
+            self.full &= (np.arange(n) <= k) | (ret_side & keep)   # from the top down, as the level falls
+            self._mix_into_tank(y, before & ~self.full)
+            self.kf = k
+            self.Vf = float(self.cV_end[k]) if k >= 0 else 0.0
+            if self.t_drain >= self.drain_s:
+                self.phase = "idle"
+            return y
+        # idle, lifting, filling. The salt volume out in the loop, self.Vf, is continuous (it can end part-way
+        # through a cell); a cell counts as full (for the heat transfer) when the salt reaches its end.
+        rho = float(self.salt.rho(T_tank))
+        V_peak = float(self.cV_end[self.i_peak])
+        V_sub = self._V_at_height(zs)                         # salt below the tank surface (pump column)
+        Vf = max(self.Vf, V_sub)
+        if m_typed is not None:                               # typed salt flow: the front moves with it
+            if m_typed <= 0.0:
+                if Vf > V_sub + 1e-12:
+                    self.m = 0.0
+                    self.phase, self.t_drain = "draining", 0.0
+                    self.h_drain0 = float(self.z_top[:self.kf + 1].max()) if self.kf >= 0 else zs
+                return y
+            V_new = Vf + float(m_typed) / rho * dt
+        elif N <= 0.0:                                        # pump off: whatever is up falls back
+            self.m = 0.0
+            if Vf > V_sub + 1e-12:
+                self.phase, self.t_drain = "draining", 0.0
+                self.h_drain0 = float(self.z_top[:self.kf + 1].max()) if self.kf >= 0 else zs
+            return y
+        else:
+            H0 = float(self.loop.pump.head(0.0, N))           # shut-off head: the highest the pump can lift
+            if Vf >= V_peak - 1e-12:                          # past the top: siphon behind the front
+                if H0 <= self.z_peak - zs:                    # cannot hold the salt over the top any more
+                    self.m = 0.0
+                    self.phase, self.t_drain, self.h_drain0 = "draining", 0.0, self.z_peak
+                    return y
+                z_front = self.z_endc[max(self.kf, 0)]
+                V_new = Vf + self._fill_flow(y, N, T_tank, z_front, zs) / rho * dt
+            else:                                             # riser: rise towards the height the pump holds
+                V_hold = self._V_at_height(zs + H0)
+                if V_hold > Vf:
+                    m_max = self._fill_flow(y, N, T_tank, self._height_at_V(Vf, zs), zs)
+                    V_new = Vf + m_max / rho * dt
+                    if V_hold < V_peak:
+                        V_new = min(V_new, V_hold)
+                else:
+                    V_new = max(V_hold, V_sub)                # the column falls back by gravity
+        self.m = rho * max(V_new - Vf, 0.0) / dt if dt > 0 else 0.0
+        T_front = self._salt_of(y, self.kf) if self.kf >= 0 else T_tank
+        while self.kf < n - 1 and self.cV_end[self.kf + 1] <= V_new + 1e-12:     # cells reached by the salt
+            self.kf += 1
+            self.full[self.kf] = True
+            self._set_salt(y, self.kf, T_front)               # new salt arrives at the front temperature
+        before = self.full.copy()
+        while self.kf >= 0 and self.cV_end[self.kf] > V_new + 1e-12:              # cells the salt left
+            self.full[self.kf] = False
+            self.kf -= 1
+        self._mix_into_tank(y, before & ~self.full)
+        self.Vf = min(V_new, float(self.cV_end[-1]))
+        self.phase = ("circulating" if self.kf >= n - 1 else
+                      "filling" if self.Vf >= V_peak - 1e-12 else
+                      "lifting" if self.Vf > V_sub + 1e-9 else "idle")
+        return y
+
+    def _V_at_height(self, h):
+        """Salt volume [m³] from the pump outlet up the riser to height h (part of a cell counted)."""
+        for i in range(self.i_peak + 1):
+            if self.z_top[i] > h:
+                z_lo = min(self.cells[i]["z_start"], self.cells[i]["z_end"])
+                f = float(np.clip((h - z_lo) / max(self.z_top[i] - z_lo, 1e-9), 0.0, 1.0))
+                return float((self.cV_end[i - 1] if i > 0 else 0.0) + f * self.cV[i])
+        return float(self.cV_end[self.i_peak])
+
+    def _height_at_V(self, V, zs):
+        """Height [m] of the salt front in the riser for a salt volume V [m³] (at least the tank surface)."""
+        i = int(np.searchsorted(self.cV_end[:self.i_peak + 1], V))
+        if i > self.i_peak:
+            return float(self.z_peak)
+        z_lo = min(self.cells[i]["z_start"], self.cells[i]["z_end"])
+        f = (V - (self.cV_end[i - 1] if i > 0 else 0.0)) / max(self.cV[i], 1e-12)
+        return float(max(z_lo + f * (self.z_top[i] - z_lo), zs))
 
     def rhs_ref(self, t, y, bc=None):
         """Reference version, one cell at a time with the steady-model functions (for checking)."""
@@ -692,34 +967,114 @@ class LoopTransient:
             C_w = float(c["wall"].rho(Tw)) * float(c["wall"].cp(Tw)) * self.Cw_geo[i]
             q_sw = hA * (Ts - Tw)
             dy[s] = (m * cp * (T_up - Ts) - q_sw) / C_s
-            dy[s + 1] = (q_sw + c["q_W"] - Ue * (Tw - c["T_ext"])) / C_w
+            dy[s + 1] = (q_sw + c["q_W"] * float(self._tape_frac(Tw)) - Ue * (Tw - c["T_ext"])) / C_w
             T_up = Ts
         if self.tank_model:
-            Tt = y[self.i_tank]
-            cp = float(salt.cp(Tt))
-            dy[self.i_tank] = (m * cp * (T_up - Tt) + float(b.get("Q_heater", 0.0)) - self.tank_loss_W) / (self.M_tank * cp)
+            dy[self.i_tank] = self._tank_rate(y[self.i_tank], T_up, m, b)
         return dy
 
     # ---- run in chunks: the flow is re-solved at the start of each chunk ----
+    # ---- live values while running (progress line / live plot) ----
+    def _tc_cells(self):
+        """Model thermocouples: [(name, loop cell index or -1 for the tank)] in loop order."""
+        seg = np.array([c["seg"] for c in self.cells])
+        out = []
+        for p in self.loop.points:
+            if p.get("type") != "thermocouple":
+                continue
+            j = p["segment"]
+            out.append((p["name"], -1 if j < 0 else int(np.where(seg == j)[0][-1])))
+        return out
+
+    def _tc_value(self, y, T_cells, i, full):
+        """What a TC in loop cell i reads: the salt if the cell is full, else the pipe wall (dry TC)."""
+        if full[i] or self.is_hx[i]:
+            return float(T_cells[i]), False
+        return float(y[self.slot[i] + 1]), True
+
+    def _live(self, y, b, tcs):
+        """Bath (tank) T, model TCs and sCO2 outlet T [°C] for one state vector."""
+        T = self.cell_T(y)
+        T_tank = float(y[self.i_tank]) if self.tank_model else float(b["T_tank"])
+        v = {"Bath": T_tank}
+        self._dry = set()
+        for name, i in tcs:
+            if i < 0:
+                v[name] = T_tank
+                continue
+            v[name], dry = self._tc_value(y, T, i, self.full)
+            if dry:
+                self._dry.add(name)
+        if self.hxt is not None:
+            a, e = self.slot["hx"]
+            v["sCO2 out"] = self.hxt.outlets(y[a:e], b.get("dP_co2", 0.0) or 0.0)[1]
+        return v
+
     def run(self, t_end, y0=None, bc=None, dt_out=1.0, chunk=1.0, chunk_fast=1.0, fast=None,
-            method="BDF", max_step=MAX_STEP, verbose=True):
+            method="BDF", max_step=MAX_STEP, verbose=True, progress="line", plot_every_s=60.0,
+            fill_chunk=0.1):
         """Integrate from t = 0 to t_end [s]. Results every dt_out seconds.
         chunk: flow update interval [s]; chunk_fast is used while fast(t) is True (e.g. during a pump trip).
+        progress (with verbose=True):
+            "line"  = one line, updated in place after every chunk: percent done, current second, salt flow,
+                      pump speed, bath and model TC temperatures, sCO2 outlet, elapsed and remaining time
+            "plot"  = the same line, plus a live plot redrawn every plot_every_s seconds of model time
+                      (bath, TCs, sCO2 outlet, salt and sCO2 flow); costs a little extra time
+            "10min" = a new line every 600 s of model time;  None = nothing
+        fill_chunk: flow / fill update interval [s] while the loop fills or drains (fill_model).
         Returns a dict of time histories."""
         y = self.y0_steady() if y0 is None else np.asarray(y0, float).copy()
         S, atol = self.jac_sparsity(), self.atol()
         t_out = np.arange(0.0, t_end + 1e-9, dt_out)
+        b = dict(self.bc0)                                    # flow at t = 0 from the inputs at t = 0
+        if bc is not None:
+            b.update({k: v for k, v in bc(0.0).items() if v is not None})
+        if self.fill_model:
+            y = self.update_fill(y, b, 0.0)
+        else:
+            self.update_flow(y, b.get("hz"), y[self.i_tank] if self.tank_model else float(b["T_tank"]), b.get("m_salt"))
         Y, M = [y.copy()], [self.m]
+        F, PH = [self.full.copy()], [self.phase]
         t, k_out, self.nfev = 0.0, 1, 0
         wall0 = time.perf_counter()
         b0 = dict(self.bc0)
+        live = verbose and progress in ("line", "plot")
+        tcs = self._tc_cells() if live else []
+        table_h = None                                          # live table (Jupyter); else one line
+        if live:
+            try:
+                from IPython import get_ipython
+                if get_ipython() is not None:
+                    from IPython.display import display
+                    table_h = display({"text/plain": "Starting ..."}, raw=True, display_id=True)
+            except Exception:
+                table_h = None
+        hist, plot_h, next_plot = None, None, 0.0
+        if verbose and progress == "plot":
+            try:
+                from IPython.display import display
+                import matplotlib.pyplot as plt
+                hist = {"t": [], "m": [], "mc": []}
+                plot_h = display(display_id=True)
+            except Exception:                                   # not in a notebook: line only
+                hist, plot_h = None, None
         while t < t_end - 1e-9:
             b = dict(b0)
             if bc is not None:
                 b.update({k: v for k, v in bc(t).items() if v is not None})
             T_tank = y[self.i_tank] if self.tank_model else float(b["T_tank"])
-            self.update_flow(y, b.get("hz"), T_tank)
+            if self.tank_model:
+                b["T_tank"] = float(T_tank)
             dt = chunk_fast if (fast is not None and fast(t)) else chunk
+            if self.fill_model:
+                moving = ("lifting", "filling", "draining")
+                if self.phase in moving:
+                    dt = min(dt, fill_chunk)
+                y = self.update_fill(y, b, dt)
+                if self.phase in moving:
+                    dt = min(dt, fill_chunk)
+            else:
+                self.update_flow(y, b.get("hz"), T_tank, b.get("m_salt"))
             t1 = min(t + dt, t_end)
             sol = solve_ivp(self.rhs, (t, t1), y, method=method, rtol=RTOL, atol=atol, max_step=max_step,
                             jac_sparsity=S, args=(bc,), dense_output=True)
@@ -728,18 +1083,112 @@ class LoopTransient:
             while k_out < t_out.size and t_out[k_out] <= t1 + 1e-9:
                 Y.append(sol.sol(t_out[k_out]))
                 M.append(self.m)
+                F.append(self.full.copy())
+                PH.append(self.phase)
                 k_out += 1
             y, t = sol.y[:, -1], t1
-            if verbose and int(t) % 600 < dt and t > 0:
+            if live:
+                el = time.perf_counter() - wall0
+                left = el / t * (t_end - t) if t > 0 else 0.0
+                b_now = dict(b0)
+                if bc is not None:
+                    b_now.update({k: v for k, v in bc(t).items() if v is not None})
+                if self.tank_model:
+                    b_now["T_tank"] = float(y[self.i_tank])
+                v = self._live(y, b_now, tcs)
+                frac = t / t_end
+                hz = b_now.get("hz")
+                mc_now = 60 * float(b_now.get("m_co2") or 0.0)
+                if table_h is not None:
+                    left_col = [("Pump", f"{hz:7.1f} Hz" if hz is not None else "      -"),
+                                ("Salt flow", f"{self.m:7.3f} kg/s"),
+                                ("Velocity", f"{self.m / (float(self.salt.rho(b_now['T_tank'])) * self.A_pipe):7.2f} m/s"),
+                                ("sCO2 flow", f"{mc_now:7.3f} kg/min")]
+                    if self.fill_model:
+                        m_tk, lvl = self.tank_state(float(b_now["T_tank"]))
+                        x_f = self.x_end[self.kf] if self.kf >= 0 else 0.0
+                        left_col += [("", ""), ("Loop", f"{self.phase:>12s}"),
+                                     ("Salt front", f"{x_f:7.2f} m"),
+                                     ("Loop full", f"{100 * self.cV[self.full].sum() / self.cV.sum():7.1f} %"),
+                                     ("Tank salt", f"{m_tk:7.2f} kg"),
+                                     ("Furnace", f"{self._furnace_W(float(b_now['T_tank'])):7.0f} W" if self.tank_model
+                                      else "  input T"),
+                                     ("Tank level", f"{lvl / 0.0254:7.2f} in")]
+                    right_col = [(k, f"{val:7.1f} °C" + ("  dry" if k in self._dry else ""))
+                                 for k, val in v.items()]
+                    lines = [f"  {100 * frac:5.1f} %    t = {t:6.0f} s of {t_end:.0f} s    "
+                             f"elapsed {el:5.0f} s    ~{left:5.0f} s left", ""]
+                    for r in range(max(len(left_col), len(right_col))):
+                        a = f"{left_col[r][0]:<10s}{left_col[r][1]:>15s}" if r < len(left_col) else " " * 25
+                        c = f"{right_col[r][0]:<10s}{right_col[r][1]:>16s}" if r < len(right_col) else ""
+                        lines.append(f"  {a}   |   {c}")
+                    table_h.update({"text/plain": "\n".join(lines)}, raw=True)
+                else:
+                    temps = "  ".join(f"{k} {val:6.1f}" for k, val in v.items())
+                    print(f"\r  {100 * frac:5.1f} %  t = {t:6.0f} s  {el:4.0f} s, ~{left:4.0f} s left | "
+                          f"salt {self.m:.3f} kg/s" + (f"  pump {hz:4.1f} Hz" if hz is not None else "")
+                          + f"  sCO2 {mc_now:.3f} kg/min | {temps} °C   ", end="", flush=True)
+                if hist is not None:
+                    hist["t"].append(t / 60.0)
+                    hist["m"].append(self.m)
+                    hist["mc"].append(60 * float(b_now.get("m_co2") or 0.0))
+                    for k, val in v.items():
+                        hist.setdefault(k, []).append(val)
+                    if t >= next_plot or t >= t_end - 1e-9:
+                        next_plot = t + plot_every_s
+                        fig, ax = plt.subplots(1, 2, figsize=(13, 4))
+                        for k in v:
+                            ax[0].plot(hist["t"], hist[k], lw=2.0 if k == "Bath" else 1.4,
+                                       ls="--" if k == "Bath" else "-", label=k)
+                        ax[0].set_xlim(0, t_end / 60.0)
+                        ax[0].set_xlabel("Time [min]"); ax[0].set_ylabel("Temperature [°C]")
+                        ax[0].set_title(f"Model temperatures (live), t = {t / 60:.1f} of {t_end / 60:.0f} min")
+                        ax[0].grid(alpha=0.3); ax[0].legend(fontsize=8, ncol=2)
+                        ax[1].plot(hist["t"], hist["m"], label="Salt flow [kg/s]")
+                        ax[1].set_xlim(0, t_end / 60.0)
+                        ax[1].set_xlabel("Time [min]"); ax[1].set_ylabel("Salt flow [kg/s]")
+                        a2 = ax[1].twinx()
+                        a2.plot(hist["t"], hist["mc"], color="C1", ls=":", label="sCO2 flow [kg/min]")
+                        a2.set_ylabel("sCO2 flow [kg/min]")
+                        ax[1].set_title(f"Flows (live): {100 * frac:.0f} % done, ~{left:.0f} s left")
+                        ax[1].grid(alpha=0.3); ax[1].legend(fontsize=8, loc="upper left")
+                        a2.legend(fontsize=8, loc="lower right")
+                        fig.tight_layout()
+                        plot_h.update(fig)
+                        plt.close(fig)
+            elif verbose and progress == "10min" and int(t) % 600 < dt and t > 0:
                 print(f"  t = {t:6.0f} s of {t_end:.0f} s, salt flow {self.m:.3f} kg/s, "
                       f"{time.perf_counter() - wall0:.0f} s elapsed")
-        return self.results(t_out[:len(Y)], np.array(Y).T, np.array(M), bc, time.perf_counter() - wall0)
+        if live and table_h is None:
+            print()
+        return self.results(t_out[:len(Y)], np.array(Y).T, np.array(M), bc, time.perf_counter() - wall0,
+                            full=np.array(F).T, phase=PH)
 
-    def results(self, t, Y, M, bc=None, wall_time=None):
-        """Time histories: salt T per loop cell, model thermocouples, HX outlets, flow."""
+    def results(self, t, Y, M, bc=None, wall_time=None, full=None, phase=None):
+        """Time histories: salt T per loop cell, model thermocouples, HX outlets, flow.
+        With the fill model also: which cells hold salt, the loop phase, the tank salt and level; a TC in an
+        empty cell reads the pipe wall (dry TC); the salt T of an empty cell is NaN."""
         nt = t.size
         T_cells = np.array([self.cell_T(Y[:, k]) for k in range(nt)]).T
         out = {"t": t, "y": Y, "m_salt": M, "T_cells": T_cells, "wall_time": wall_time, "nfev": self.nfev}
+        if full is not None and self.fill_model:
+            out["full"], out["phase"] = full, list(phase)
+            out["loop_full_pct"] = 100 * (self.cV[:, None] * full).sum(axis=0) / self.cV.sum()
+            Tt = (Y[self.i_tank] if self.tank_model else
+                  np.array([(bc(tk) if bc else {}).get("T_tank", self.T_tank0) for tk in t]))
+            rho_t = np.array([float(self.salt.rho(x)) for x in Tt])
+            out["tank_salt_kg"] = self.M_total - rho_t * (self.cV[:, None] * full).sum(axis=0)
+            save_full = self.full.copy()
+            lv = []
+            for k in range(nt):
+                self.full = full[:, k]
+                lv.append(self.tank_state(Tt[k])[1])
+            self.full = save_full
+            out["tank_level_mm"] = 1000 * np.array(lv)
+            out["tank_level_in"] = np.array(lv) / 0.0254
+            out["velocity_m_s"] = np.asarray(M) / (rho_t * self.A_pipe)
+            T_cells = np.where(full, T_cells, np.nan)
+            out["T_cells"] = T_cells
         seg = np.array([c["seg"] for c in self.cells])
         for p in self.loop.points:
             if p.get("type") != "thermocouple":
@@ -749,7 +1198,12 @@ class LoopTransient:
                 out[p["name"]] = (Y[self.i_tank] if self.tank_model else
                                   np.array([(bc(tk) if bc else {}).get("T_tank", self.T_tank0) for tk in t]))
             else:
-                out[p["name"]] = T_cells[np.where(seg == j)[0][-1]]
+                i = np.where(seg == j)[0][-1]
+                if full is not None and self.fill_model and not self.is_hx[i]:
+                    out[p["name"]] = np.where(full[i], T_cells[i], Y[self.slot[i] + 1])   # dry TC: the wall
+                    out[p["name"] + "_wet"] = full[i].copy()
+                else:
+                    out[p["name"]] = T_cells[i]
         if self.hxt is not None:
             a, e = self.slot["hx"]
             dPs = [(bc(tk) if bc else {}).get("dP_co2", 0.0) or 0.0 for tk in t]
@@ -757,7 +1211,11 @@ class LoopTransient:
             out["T_salt_hx_out"], out["T_co2_out"] = o[:, 0], o[:, 1]
             Ts = Y[a:e:HXTransient.NV]                         # HX salt boxes
             Tw = Y[a + 1:e:HXTransient.NV]                     # HX inner wall boxes (mid-wall)
-            out["T_hx_min_salt"], out["T_hx_min_wall"] = Ts.min(axis=0), Tw.min(axis=0)
+            wet = full[self.hx_seg_cell] if (full is not None and self.fill_model) else np.ones(Ts.shape, bool)
+            Ts = np.where(wet, Ts, np.nan)
+            with np.errstate(all="ignore"):
+                out["T_hx_min_salt"] = np.array([np.nanmin(c) if np.any(np.isfinite(c)) else np.nan for c in Ts.T])
+            out["T_hx_min_wall"] = Tw.min(axis=0)
             T_surf = []
             for k in range(nt):
                 bk = dict(self.bc0)
@@ -765,12 +1223,13 @@ class LoopTransient:
                     bk.update({kk: v for kk, v in bc(t[k]).items() if v is not None})
                 f = self.hxt.films(Y[a:e, k], max(M[k], 1e-9), bk["m_co2"], bk.get("dP_co2", 0.0) or 0.0)
                 T_surf.append(f["T_surf"])
-            T_surf = np.array(T_surf).T                        # (segments, times)
+            T_surf = np.where(wet, np.array(T_surf).T, np.nan)   # (segments, times); NaN = no salt
             out["T_hx_surf"] = T_surf
-            out["T_hx_min_surf"] = T_surf.min(axis=0)
+            out["T_hx_min_surf"] = np.array([np.nanmin(c) if np.any(np.isfinite(c)) else np.nan for c in T_surf.T])
             out["x_hx"] = np.cumsum(self.hxt.dx) - 0.5 * self.hxt.dx
         if self.tank_model:
             out["T_tank"] = Y[self.i_tank]
+            out["furnace_W"] = np.array([self._furnace_W(x) for x in Y[self.i_tank]])
         return out
 
 
@@ -819,7 +1278,73 @@ def check_loop_steady(res, k_ins=None, h_out=10.0, verbose=True, t_check=600.0):
 
 
 # =============================================================
-#  Step 4: boundary conditions from the rig loggers (11/20 test)
+#  Step 4a: typed (manual) inputs and start state
+# =============================================================
+def _schedule(points, name):
+    """Typed schedule [(time [min], value), ...] -> (t [s], value) arrays for straight-line interpolation.
+    The same time twice gives a sudden step (the second point is moved 0.1 s later)."""
+    pts = sorted(((float(t), float(v)) for t, v in points), key=lambda p: p[0])
+    if not pts:
+        raise ValueError(f"{name}: the schedule is empty")
+    t = [60.0 * pts[0][0]]
+    v = [pts[0][1]]
+    for tm, val in pts[1:]:
+        ts = 60.0 * tm
+        if ts <= t[-1]:
+            ts = t[-1] + 0.1                                      # step: 0.1 s ramp
+        t.append(ts)
+        v.append(val)
+    return np.array(t), np.array(v)
+
+
+def manual_boundary(T_tank, T_co2_in, m_co2_kg_min, P_co2_bar, pump_hz, m_salt_kg_s=None):
+    """Model inputs typed as schedules [(time [min from start], value), ...]; straight lines between the
+    points, the last value is held after the last point. Units: °C, °C, kg/min, bar abs, Hz, kg/s.
+    m_salt_kg_s = None: the salt flow comes from the pump speed and the pump curve.
+    m_salt_kg_s = a schedule: the salt flow is typed (the pump curve is not used).
+    Returns (make_bc, start): make_bc(P_set_Pa) -> bc(t) for LoopTransient.run (dP_co2 = P - P_set),
+    and start = the inputs at t = 0 (T_tank, T_co2_in, m_co2 [kg/s], P_co2 [Pa], hz, m_salt [kg/s] or None)."""
+    sch = {"T_tank": _schedule(T_tank, "T_tank"), "T_co2_in": _schedule(T_co2_in, "T_co2_in"),
+           "m_co2": _schedule(m_co2_kg_min, "m_co2"), "P": _schedule(P_co2_bar, "P_co2"),
+           "hz": _schedule(pump_hz, "pump_hz")}
+    if m_salt_kg_s is not None:
+        sch["m_salt"] = _schedule(m_salt_kg_s, "m_salt")
+    val = lambda k, t: float(np.interp(t, *sch[k]))
+    m_salt = (lambda t: max(val("m_salt", t), 0.0)) if "m_salt" in sch else (lambda t: None)
+    start = {"T_tank": val("T_tank", 0.0), "T_co2_in": val("T_co2_in", 0.0), "m_co2": val("m_co2", 0.0) / 60.0,
+             "P_co2": val("P", 0.0) * 1e5, "hz": val("hz", 0.0), "m_salt": m_salt(0.0)}
+
+    def make_bc(P_set_Pa):
+        def bc(t):
+            return {"T_tank": val("T_tank", t), "T_co2_in": val("T_co2_in", t), "m_co2": val("m_co2", t) / 60.0,
+                    "dP_co2": val("P", t) * 1e5 - P_set_Pa, "hz": val("hz", t), "m_salt": m_salt(t)}
+        return bc
+    return make_bc, start
+
+
+def uniform_start(lt, T_salt, T_wall=None, T_co2=None, T_wall_hx=None):
+    """Idle start state: every salt box at T_salt, every pipe wall box at T_wall (default T_salt), the HX
+    walls at T_wall_hx (default T_wall) and the sCO2 in the HX at T_co2 (default: the sCO2 inlet T) [°C],
+    at the sCO2 pressure of the set-up solution. lt: LoopTransient. Returns y0 for lt.run."""
+    T_wall = T_salt if T_wall is None else T_wall
+    T_wall_hx = T_wall if T_wall_hx is None else T_wall_hx
+    y = lt.y0_steady()
+    for i in lt.i_pipe:
+        y[lt.slot[i]], y[lt.slot[i] + 1] = T_salt, T_wall
+    if lt.hxt is not None:
+        a, e = lt.slot["hx"]
+        blk = y[a:e].reshape(lt.hxt.n, HXTransient.NV)
+        blk[:, 0], blk[:, 1], blk[:, 2] = T_salt, T_wall_hx, T_wall_hx
+        Tc0 = lt.hx.Tc_in if T_co2 is None else float(T_co2)
+        blk[:, 3] = [lt.hx.co2.h_TP(Tc0, P) for P in lt.hxt.P]
+        y[a:e] = blk.ravel()
+    if lt.tank_model:
+        y[lt.i_tank] = T_salt
+    return y
+
+
+# =============================================================
+#  Step 4b: rig data (validation), and rig loggers as inputs (optional)
 # =============================================================
 def rig_boundary(salt_csv, sco2_csv, t_start, t_end, cols, smooth_s=60.0):
     """Measured inputs as functions of time, t = 0 at t_start.
@@ -884,6 +1409,57 @@ def compare_metrics(r, meas, pairs):
     return pd.DataFrame(rows)
 
 
+def plot_transient_results(r, bc, loop, title="", save=None):
+    """Model results of a transient run (no rig data), 2x2: thermocouples (dotted = dry: the TC reads the
+    pipe wall), salt flow and pump speed, tank level and loop fill, sCO2 flow and outlet temperature."""
+    import matplotlib.pyplot as plt
+    tm = r["t"] / 60.0
+    hz_t = np.array([bc(t)["hz"] for t in r["t"]])
+    mc_t = np.array([60 * bc(t)["m_co2"] for t in r["t"]])
+    tc_names = [p["name"] for p in loop.points if p.get("type") == "thermocouple"]
+    fig, ax = plt.subplots(2, 2, figsize=(13, 8), sharex=True)
+    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+    a = ax[0, 0]
+    a.plot(tm, r.get("T_tank", np.array([bc(t)["T_tank"] for t in r["t"]])), "k--", lw=1.5, label="Tank (bath)")
+    for c, name in zip(colors, tc_names):
+        if name not in r or name == "TC-0":
+            continue
+        T = np.asarray(r[name], float)
+        wet = r.get(name + "_wet", np.ones(T.size, bool))
+        a.plot(tm, np.where(wet, T, np.nan), color=c, lw=1.6, label=name)
+        a.plot(tm, np.where(~wet, T, np.nan), color=c, lw=1.0, ls=":")
+    a.set_title("Thermocouples (dotted = dry, reads the pipe wall)")
+    a.set_ylabel("Temperature [°C]"); a.grid(alpha=0.3); a.legend(fontsize=8, ncol=2)
+    a = ax[0, 1]
+    a.plot(tm, r["m_salt"], color=colors[0], label="Salt flow [kg/s]")
+    a.set_ylabel("Salt flow [kg/s]"); a.grid(alpha=0.3)
+    a2 = a.twinx(); a2.plot(tm, hz_t, color=colors[1], ls="--", label="Pump [Hz]"); a2.set_ylabel("Pump speed [Hz]")
+    a.legend(fontsize=8, loc="upper left"); a2.legend(fontsize=8, loc="lower right")
+    a.set_title("Salt flow (model) and pump speed (input)")
+    a = ax[1, 0]
+    if "tank_level_in" in r:
+        a.plot(tm, r["tank_level_in"], color=colors[2], label="Tank level [in]")
+        a.set_ylabel("Tank level [in]")
+        a2 = a.twinx(); a2.plot(tm, r["loop_full_pct"], color=colors[3], ls="--", label="Loop full [%]")
+        a2.set_ylabel("Loop full [%]"); a2.legend(fontsize=8, loc="lower right")
+        a.legend(fontsize=8, loc="upper left")
+    a.set_title("Tank level and loop fill"); a.grid(alpha=0.3); a.set_xlabel("Time [min]")
+    a = ax[1, 1]
+    a.plot(tm, r["T_co2_out"], color=colors[4], label="sCO2 outlet T [°C]")
+    a.plot(tm, [bc(t)["T_co2_in"] for t in r["t"]], color=colors[4], ls=":", label="sCO2 inlet T [°C]")
+    a.set_ylabel("Temperature [°C]"); a.grid(alpha=0.3)
+    a2 = a.twinx(); a2.plot(tm, mc_t, color=colors[5], ls="--", label="sCO2 flow [kg/min]")
+    a2.set_ylabel("sCO2 flow [kg/min]")
+    a.legend(fontsize=8, loc="upper left"); a2.legend(fontsize=8, loc="lower right")
+    a.set_title("sCO2 side"); a.set_xlabel("Time [min]")
+    fig.suptitle(title)
+    fig.tight_layout()
+    if save:
+        fig.savefig(save, dpi=150)
+    plt.show()
+    return fig
+
+
 def plot_rig_comparison(r, meas, pairs, bc=None, title="", save=None):
     """Model vs measured thermocouples (left column) and the measured inputs + model salt flow (right).
     pairs: {label: (model key in r, measured name in meas)}."""
@@ -905,19 +1481,29 @@ def plot_rig_comparison(r, meas, pairs, bc=None, title="", save=None):
     ax[1, 0].set_title("sCO2 outlet")
     if bc is not None:
         b = [bc(t) for t in r["t"]]
-        ax[0, 1].plot(tm, [x["T_tank"] for x in b], color=colors[0], label="Tank (bath) T, input [°C]")
+        if "T_tank" in r:
+            ax[0, 1].plot(tm, r["T_tank"], color=colors[0], label="Tank (bath) T, model (mixed tank) [°C]")
+        else:
+            ax[0, 1].plot(tm, [x["T_tank"] for x in b], color=colors[0], label="Tank (bath) T, input [°C]")
         ax[0, 1].plot(tm, [x["T_co2_in"] for x in b], color=colors[1], label="sCO2 inlet T, input [°C]")
         ax[0, 1].legend(fontsize=8)
         a2 = ax[0, 1].twinx()
         a2.plot(tm, [60 * x["m_co2"] for x in b], color=colors[2], label="sCO2 flow, input [kg/min]")
         a2.set_ylabel("sCO2 flow [kg/min]")
         a2.legend(fontsize=8, loc="lower right")
-    ax[0, 1].set_title("Measured inputs (boundary conditions)")
+    ax[0, 1].set_title("Model inputs (boundary conditions)")
     ax[0, 1].set_ylabel("Temperature [°C]")
     ax[0, 1].grid(alpha=0.3)
-    ax[1, 1].plot(tm, r["m_salt"], color=colors[3])
-    ax[1, 1].set_title("Salt flow (model, from the pump curve)")
+    ax[1, 1].plot(tm, r["m_salt"], color=colors[3], label="Salt flow (model) [kg/s]")
+    typed = bc is not None and bc(0.0).get("m_salt") is not None
+    ax[1, 1].set_title("Salt flow (model, typed)" if typed else "Salt flow (model, from the pump curve)")
     ax[1, 1].set_ylabel("Salt flow [kg/s]")
+    if bc is not None and "hz" in bc(0.0) and not typed:
+        a3 = ax[1, 1].twinx()
+        a3.plot(tm, [bc(t)["hz"] for t in r["t"]], color=colors[4], ls=":", label="Pump speed, input [Hz]")
+        a3.set_ylabel("Pump speed [Hz]")
+        a3.legend(fontsize=8, loc="lower right")
+        ax[1, 1].legend(fontsize=8, loc="upper left")
     ax[1, 1].grid(alpha=0.3)
     for a in ax[1]:
         a.set_xlabel("Time from start [min]")

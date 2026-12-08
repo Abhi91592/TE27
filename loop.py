@@ -250,7 +250,7 @@ class KLoss:
 class LoopLayout:
     """Pump-in-tank loop built from a list of pieces in flow order."""
 
-    def __init__(self, parts, pump, tube_od_in, tube_wall_in, roughness=1.5e-6,
+    def __init__(self, parts, pump, tube_od_in, tube_wall_in, roughness=1.5e-6, cell_m=0.05,
                  salt_gap=0.05, return_type="full", tank_salt_volume=None,
                  salt=HitecSalt, bend_R_in=4.5, tape_heaters=None,
                  tank_id_in=None, tank_depth_in=None, salt_mass_kg=None, tank_top_z=None, salt_T=300.0,
@@ -272,7 +272,8 @@ class LoopLayout:
         return_z: height of the return outlet above the datum [m] (0 = the return outlet is the datum).
         datum_label: what 0 m is, for the drawing axis (e.g. "TANK BASE").
         union_len_in: body length of every compression union [inch]; added as tube, half on each side.
-        Without a tank: salt_gap = return outlet height above the salt surface [m] (old input)."""
+        Without a tank: salt_gap = return outlet height above the salt surface [m] (old input).        cell_m: length of the loop cells [m] (mesh size of the thermal model; default 0.05 = 5 cm).
+        """
         if return_type not in ("full", "free_fall"):
             raise ValueError('return_type must be "full" or "free_fall"')
         self.tank = None
@@ -294,6 +295,7 @@ class LoopLayout:
         self.hx_model = None           # HX model (hx.py) for the HX salt passage in section_losses / system_head
         self.D, self.wall_t = tube_size(tube_od_in, tube_wall_in)
         self.roughness = roughness
+        self.cell_m = float(cell_m)                           # loop cell length [m] (mesh size)
         self.return_z = float(return_z)     # return outlet height above the datum [m]
         self.datum_label = datum_label
         self.z0 = 0.0                       # set by rebuild() so the return outlet is at return_z
@@ -359,7 +361,7 @@ class LoopLayout:
                                      f"use back=True for a piece running back toward the start")
                 dz = p.length * np.sin(np.radians(p.incline))
                 seg = Segment(p.name, p.length, dz, D, self.wall_t, roughness=self.roughness,
-                              n_cells=max(2, int(round(p.length / 0.05))),
+                              n_cells=max(2, int(round(p.length / self.cell_m))),
                               power=p.heater_W, ins_t=p.ins_t, hx=p.hx,
                               bends=tuple(p.hx_bends), coil=p.coil)
                 kind = "heater" if value_at(p.heater_W, 0) > 0 else ("HX" if p.hx else "straight")
@@ -376,7 +378,7 @@ class LoopLayout:
                 if abs(th3 - p.angle) > 0.5:
                     bend_mismatch.append(f"piece {i}: Bend({p.angle:g}) but the pieces around it turn {th3:.1f}° (3-D)")
                 seg = Segment(f"{p.name} {p.angle:.0f}°", L, dz, D, self.wall_t, roughness=self.roughness,
-                              bends=((R / D, p.angle),), n_cells=max(1, int(round(L / 0.05))))
+                              bends=((R / D, p.angle),), n_cells=max(1, int(round(L / self.cell_m))))
                 kind = "bend"
                 K_row = (lambda Re, rd=R / D, ang=p.angle, rr=self.roughness / D: float(bend_K(Re, rd, ang, rel_rough=rr)))
 

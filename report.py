@@ -348,8 +348,8 @@ def _transient_blocks(tr):
         ("RUN", [
             ("Time window", f"{t_start} to {t_end[-5:]} ({rt['t'][-1] / 60:.0f} min), results every "
                             f"{rt['t'][1] - rt['t'][0]:.0f} s"),
-            ("Start state", "steady solution at the start conditions"),
-            ("Inputs (measured)", "tank (bath) T, sCO2 inlet T, sCO2 flow, sCO2 pressure"),
+            ("Start state", tr.get("start_note", "steady solution at the start conditions")),
+            ("Inputs", tr.get("inputs_note", "tank T, sCO2 inlet T, sCO2 flow, sCO2 pressure")),
             ("Pump", f"{tr.get('hz', float('nan')):g} Hz; salt flow {rt['m_salt'].min():.3f} to "
                      f"{rt['m_salt'].max():.3f} kg/s (pump curve, quasi-steady)")]),
         ("SOLVER", [
@@ -370,9 +370,9 @@ def _transient_blocks(tr):
     f2 = "{:.2f}"
     doc.append(("text", _table_text(f"ERRORS: model - measured (cal = to {t_split[-5:]}, val = from {t_split[-5:]})",
                                     tab, {c: f2 for c in tab.columns if c != "sensor"})))
-    T_min_salt, T_min_surf = rt["T_hx_min_salt"].min(), rt["T_hx_min_surf"].min()
-    k_min = int(rt["T_hx_min_surf"].argmin())
-    x_min = rt["x_hx"][rt["T_hx_surf"][:, k_min].argmin()]
+    T_min_salt, T_min_surf = np.nanmin(rt["T_hx_min_salt"]), np.nanmin(rt["T_hx_min_surf"])   # NaN = HX empty
+    k_min = int(np.nanargmin(rt["T_hx_min_surf"]))
+    x_min = rt["x_hx"][np.nanargmin(rt["T_hx_surf"][:, k_min])]
     t_fr = tr.get("t_freeze", float("nan"))
     doc.append(("text", _kv([("FREEZE MARGIN (heat exchanger)", [
         ("Coldest salt", tC(T_min_salt, 1)),

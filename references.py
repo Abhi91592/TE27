@@ -358,7 +358,7 @@ EQUATIONS = [
 
     ("Transient", "Pipe cell (2 boxes)",
      "salt: C_s·dT_s/dt = ṁcp(T_up − T_s) − hA(T_s − T_w);  "
-     "wall: C_w·dT_w/dt = hA(T_s − T_w) + q_tape − U_ins·dx·(T_w − T_room);  C = ρ·cp·V",
+     "wall: C_w·dT_w/dt = hA(T_s − T_w) + f_tape·q_tape − U_ins·dx·(T_w − T_room);  C = ρ·cp·V",
      "solver_transient.py: LoopTransient.rhs, rhs_ref", ["Incropera", "Patankar1980"],
      "Unsteady form of the steady cell balance (Incropera Eq. 8.34/8.37). hA, U_ins and the properties "
      "are evaluated at the current temperatures. Axial conduction neglected, as in the steady model."),
@@ -399,39 +399,92 @@ EQUATIONS = [
      "Gives the same Jacobian as the full finite-difference matrix, with far fewer rhs calls."),
 
     ("Transient", "Salt flow (quasi-steady)",
-     "ṁ(t) from the pump curve + buoyancy head at the current temperatures (same operating-point solve "
-     "as the steady model), held for 30 s, then solved again",
+     "ṁ(t) from the pump curve at the typed pump speed + buoyancy head at the current temperatures (same "
+     "operating-point solve as the steady model), held for FLOW_UPDATE_S, then solved again. "
+     "Option: ṁ(t) typed directly (SALT_FLOW_MODE = typed, like a flow controller)",
      "solver_transient.py: LoopTransient.update_flow, run (chunk)", ["Fei2021"],
      "ASSUMPTION: no fluid inertia (the salt flow settles in about 1 s, much faster than the thermal "
      "response). The steady pump curve is used during transients, as in Fei et al. (2021)."),
 
     ("Transient", "sCO2 pressure (quasi-steady)",
-     "P(x, t) = P_steady(x) + ΔP_meas(t);  ΔP_meas = measured upstream pressure − set pressure",
+     "P(x, t) = P_setup(x) + ΔP(t);  ΔP = typed inlet pressure − set-up pressure",
      "solver_transient.py: HXTransient._h_in, films", [],
      "ASSUMPTION: the shape of the pressure profile along the HX does not change during the transient "
      "(the HX pressure drop is about 2 kPa of 9.5 MPa)."),
 
-    ("Transient", "Initial state",
-     "y(0) = steady solution (solve_steady) at the measured start conditions",
-     "solver_transient.py: LoopTransient.y0_steady, HXTransient.y0_steady", [],
-     "ASSUMPTION: the loop is at steady state at the start time. The disturbed start "
-     "(20 K colder) returns to the steady state (checked)."),
+    ("Transient", "Model inputs (typed schedules)",
+     "Pump speed (or salt flow), tank T, sCO2 flow, inlet T and pressure: lists of (time, value), "
+     "straight lines between the points, last value held; the same time twice = a step (0.1 s ramp)",
+     "solver_transient.py: manual_boundary, _schedule;  transient_inputs.py", [],
+     "Model formulation. The rig data are not model inputs: they are used only to validate. "
+     "rig_boundary (measured inputs, centred 60 s mean) is kept for a validation run."),
 
-    ("Transient", "Boundary conditions from the rig",
-     "Tank (bath) T, sCO2 inlet T, sCO2 mass flow, sCO2 pressure: centred 60 s rolling mean, "
-     "then linear interpolation in time",
-     "solver_transient.py: rig_boundary", [],
-     "Model formulation. The smoothing removes logger noise (1 °C resolution) without moving the steps."),
+    ("Transient", "Set-up solve",
+     "solve_steady at the set (largest) pump speed or salt flow and sCO2 flow of the schedules",
+     "MSLoop_Transient Cell 8;  solver_transient.py: LoopTransient.__init__, HXTransient.__init__", [],
+     "Builds the cells, the HX segments, the sCO2 pressure profile shape and the G_so/U_sh split. "
+     "It is the start state only with INIT = steady."),
+
+    ("Transient", "Initial state",
+     "INIT = idle: pump off, loop empty above the tank salt surface (fill model); pipe walls at INIT_T_WALL, "
+     "HX walls at INIT_T_WALL_HX, sCO2 standing at INIT_T_CO2;  INIT = steady: y(0) = set-up solution",
+     "solver_transient.py: uniform_start, LoopTransient.start_idle, y0_steady", [],
+     "ASSUMPTION: uniform starting temperatures per group (pipe walls, HX walls). The HX walls start at the "
+     "sCO2 temperature: the HX has no heater (11/20: sCO2 outlet TC 42 °C, HX inlet TC 26 °C before the "
+     "pump start). The steady start returns to the steady state after a 20 K disturbance (checked)."),
+
+    ("Transient", "Filling (pump start)",
+     "lifting: the salt column rises in the riser at Q from H_pump(Q, N) = (z_front − z_tank) + f·ΔH_loss(Q), "
+     "and stops at z_tank + H_pump(0, N) (shut-off head);  filling (front past the highest point): "
+     "front advances at Q/A, static head z_front − z_tank (siphon behind the front);  circulating: loop full",
+     "solver_transient.py: LoopTransient.update_fill, _fill_flow", [],
+     "ASSUMPTION: sharp front, filled behind it; salt arriving in an empty cell takes the front temperature; "
+     "losses of the full loop scaled by the filled fraction f; cell resolution (5 cm). The steady pump curve "
+     "is used, as for the running loop (Fei et al. 2021)."),
+
+    ("Transient", "Draining (pump stop)",
+     "when the pump can no longer keep the flow: the salt level in both legs falls from the highest point "
+     "to the tank surface in DRAIN_S (linear); the riser drains through the pump, the return side out of "
+     "the return outlet",
+     "solver_transient.py: LoopTransient.update_fill (draining)", [],
+     "ASSUMPTION: fixed drain time (drain hydraulics not modelled); no salt film left on the walls."),
+
+    ("Transient", "Empty cells and dry TCs",
+     "empty pipe cell: no salt-wall heat flow, the salt box is frozen;  empty HX segment: inner wall "
+     "<-> sCO2 only, outer wall -> room only;  a TC in an empty cell reads the pipe wall",
+     "solver_transient.py: LoopTransient.rhs, HXTransient.block_rates (full=), _tc_value, results", [],
+     "ASSUMPTION: no heat transfer to the cover gas inside an empty pipe; a dry TC reads the wall."),
+
+    ("Transient", "Tank level",
+     "V_tank = M_salt/ρ(T_tank) − Σ V_full cells;  level from the tank geometry (half-ellipsoid dish + "
+     "cylinder);  the pump-start static head uses this level",
+     "solver_transient.py: LoopTransient._z_salt, tank_state;  loop.py: tank_volume_below, tank_level", [],
+     "Model formulation. The 11/20 measured running level suggests the return side runs only partly full "
+     "(about 40 %): not modelled yet (the loop is taken as full)."),
+
+    ("Transient", "Tape heater set temperature",
+     "f_tape = clip((T_set + band/2 − T_w)/band, 0, 1)  (full power below T_set − band/2, off above "
+     "T_set + band/2)",
+     "solver_transient.py: LoopTransient._tape_frac", [],
+     "ASSUMPTION: proportional controller on the pipe wall temperature, in place of the rig controllers."),
+
+    ("Transient", "Tank (option: mixed tank)",
+     "M_tank·cp·dT_tank/dt = ṁ_ret·cp·(T_ret − T_tank) + Q_furnace(T_tank) − UA·(T_tank − T_room);  "
+     "drained salt mixes in at its own temperature;  default: T_tank typed (TANK_MODEL = input)",
+     "solver_transient.py: LoopTransient._tank_rate, _furnace_W, _mix_into_tank", [],
+     "ASSUMPTION: one well-mixed box; furnace with a proportional band; furnace power and tank loss to "
+     "be set from the rig (placeholders now)."),
 
     ("Transient", "Freeze margin",
      "T_surf = T_s − G_sw(T_s − T_w)/(h_s·πD_co·dx);  margin = min over x and t of (T_surf − T_freeze)",
      "solver_transient.py: HXTransient.films, LoopTransient.results", ["Incropera", "SerranoLopez2013"],
-     "Salt-side surface of the inner tube (coldest surface the salt touches). T_freeze = 142 °C (HITEC)."),
+     "Salt-side surface of the inner tube (coldest surface the salt touches), only while the HX holds salt. "
+     "T_freeze = 142 °C (HITEC). Freezing itself is not modelled: below T_freeze the results are not physical."),
 
     ("Transient", "Validation metrics",
      "e = T_model − T_meas;  RMSE = √(mean e²);  max |e|;  mean e;  "
      "calibration window before T_SPLIT, validation window after",
-     "solver_transient.py: compare_metrics, measured_tc", ["Lappalainen2019"],
+     "solver_transient.py: compare_metrics, measured_tc (validation run, separate)", ["Lappalainen2019"],
      "Measured TCs smoothed with a centred 10 s mean; model interpolated to the measurement times. "
      "Calibrate on one part of the data and validate on the other, as in Lappalainen et al. (2019)."),
 ]
