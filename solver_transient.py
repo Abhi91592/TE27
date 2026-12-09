@@ -463,14 +463,17 @@ class LoopTransient:
 
     def __init__(self, res, salt=None, tank_model=False, tank_loss_W=0.0, co2_table=True, dP_range=1.0e6,
                  k_ins=None, h_out=10.0, fill_model=False, drain_s=10.0, tape_set_C=None, tape_band_K=10.0,
-                 furnace_set_C=None, furnace_max_W=0.0, furnace_band_K=5.0, tank_UA_W_K=0.0, T_room=None):
+                 furnace_set_C=None, furnace_max_W=0.0, furnace_band_K=5.0, tank_UA_W_K=0.0, T_room=None,
+                 furnace_UA_W_K=0.0, tank_C_extra_J_K=0.0):
         """fill_model: True = the loop fills from the tank when the pump lifts the salt over the top, and
         drains back by gravity (in drain_s seconds) when the pump can no longer hold it (see update_fill).
         tape_set_C: tape heater set temperature [°C] (None = fixed power): full power below
         tape_set_C - tape_band_K/2, off above tape_set_C + tape_band_K/2, in between in proportion.
         tank_model=True: the tank is one well-mixed box of salt (its mass follows the filling and draining):
             M cp dT/dt = m_return cp (T_return - T) + Q_furnace(T) + Q_heater(bc) - tank_loss_W - UA (T - T_room)
-        Q_furnace = furnace_max_W, less as T comes within furnace_band_K of furnace_set_C (proportional).
+        Q_furnace = furnace_UA_W_K * (T_furnace(t) - T) with the furnace temperature from bc ("T_furnace");
+        or (no furnace_UA_W_K) furnace_max_W, less as T comes within furnace_band_K of furnace_set_C.
+        tank_C_extra_J_K: heat capacity of the tank steel, added to the salt's.
         Salt that drains back from the loop mixes into the tank at its own temperature."""
         from steady_state_solver import _flow_from_pump, _loop_dp
         self._flow_from_pump = _flow_from_pump
@@ -515,6 +518,7 @@ class LoopTransient:
         self.furnace_set = None if furnace_set_C is None else float(furnace_set_C)
         self.furnace_max, self.furnace_band = float(furnace_max_W), float(furnace_band_K)
         self.tank_UA = float(tank_UA_W_K)
+        self.furnace_UA, self.tank_C_extra = float(furnace_UA_W_K), float(tank_C_extra_J_K)
         self.T_room = float(T_room) if T_room is not None else float(cells[0]["T_ext"])
         self.bc0 = {"T_tank": self.T_tank0, "hz": self.hz0, "T_co2_in": self.hx.Tc_in if self.hx else None,
                     "m_co2": self.hx.mc if self.hx else None, "dP_co2": 0.0, "Q_heater": 0.0}
@@ -718,8 +722,12 @@ class LoopTransient:
             return self.M_total - float(self.salt.rho(T_tank)) * float(self.cV[self.full].sum())
         return self.M_tank
 
-    def _furnace_W(self, Tt):
-        """Furnace power on the tank [W]: full below the set point, proportional within the band."""
+    def _furnace_W(self, Tt, b=None):
+        """Furnace heat into the tank salt [W]: furnace_UA * (T_furnace - T_tank) with the typed furnace
+        temperature, or (set-point heater) full power below the set point, proportional within the band."""
+        if self.furnace_UA > 0:
+            Tf = None if b is None else b.get("T_furnace")
+            return 0.0 if Tf is None else self.furnace_UA * (float(Tf) - float(Tt))
         if self.furnace_set is None or self.furnace_max <= 0:
             return 0.0
         return self.furnace_max * float(np.clip((self.furnace_set + 0.5 * self.furnace_band - Tt)
@@ -729,9 +737,9 @@ class LoopTransient:
         """dT/dt of the well-mixed tank [K/s]. Salt comes back only when the return line is full."""
         cpt = float(self.salt.cp(Tt))
         m_ret = m if (not self.fill_model or self.full[-1]) else 0.0
-        Q = (m_ret * cpt * (T_ret - Tt) + self._furnace_W(Tt) + float(b.get("Q_heater", 0.0) or 0.0)
+        Q = (m_ret * cpt * (T_ret - Tt) + self._furnace_W(Tt, b) + float(b.get("Q_heater", 0.0) or 0.0)
              - self.tank_loss_W - self.tank_UA * (Tt - self.T_room))
-        return Q / (max(self._tank_mass(Tt), 1e-6) * cpt)
+        return Q / (max(self._tank_mass(Tt), 1e-6) * cpt + self.tank_C_extra)
 
     def _mix_into_tank(self, y, gone):
         """Salt of the loop cells 'gone' (just drained) mixes into the well-mixed tank (tank_model)."""
@@ -1111,8 +1119,8 @@ class LoopTransient:
                                      ("Salt front", f"{x_f:7.2f} m"),
                                      ("Loop full", f"{100 * self.cV[self.full].sum() / self.cV.sum():7.1f} %"),
                                      ("Tank salt", f"{m_tk:7.2f} kg"),
-                                     ("Furnace", f"{self._furnace_W(float(b_now['T_tank'])):7.0f} W" if self.tank_model
-                                      else "  input T"),
+                                     ("Furnace", f"{self._furnace_W(float(b_now['T_tank']), b_now):7.0f} W"
+                                      if self.tank_model else "  input T"),
                                      ("Tank level", f"{lvl / 0.0254:7.2f} in")]
                     right_col = [(k, f"{val:7.1f} °C" + ("  dry" if k in self._dry else ""))
                                  for k, val in v.items()]
@@ -1229,7 +1237,8 @@ class LoopTransient:
             out["x_hx"] = np.cumsum(self.hxt.dx) - 0.5 * self.hxt.dx
         if self.tank_model:
             out["T_tank"] = Y[self.i_tank]
-            out["furnace_W"] = np.array([self._furnace_W(x) for x in Y[self.i_tank]])
+            out["furnace_W"] = np.array([self._furnace_W(x, bc(tk) if bc else None)
+                                         for x, tk in zip(Y[self.i_tank], t)])
         return out
 
 
@@ -1297,7 +1306,7 @@ def _schedule(points, name):
     return np.array(t), np.array(v)
 
 
-def manual_boundary(T_tank, T_co2_in, m_co2_kg_min, P_co2_bar, pump_hz, m_salt_kg_s=None):
+def manual_boundary(T_tank, T_co2_in, m_co2_kg_min, P_co2_bar, pump_hz, m_salt_kg_s=None, T_furnace=None):
     """Model inputs typed as schedules [(time [min from start], value), ...]; straight lines between the
     points, the last value is held after the last point. Units: °C, °C, kg/min, bar abs, Hz, kg/s.
     m_salt_kg_s = None: the salt flow comes from the pump speed and the pump curve.
@@ -1309,6 +1318,8 @@ def manual_boundary(T_tank, T_co2_in, m_co2_kg_min, P_co2_bar, pump_hz, m_salt_k
            "hz": _schedule(pump_hz, "pump_hz")}
     if m_salt_kg_s is not None:
         sch["m_salt"] = _schedule(m_salt_kg_s, "m_salt")
+    if T_furnace is not None:
+        sch["T_furnace"] = _schedule(T_furnace, "T_furnace")
     val = lambda k, t: float(np.interp(t, *sch[k]))
     m_salt = (lambda t: max(val("m_salt", t), 0.0)) if "m_salt" in sch else (lambda t: None)
     start = {"T_tank": val("T_tank", 0.0), "T_co2_in": val("T_co2_in", 0.0), "m_co2": val("m_co2", 0.0) / 60.0,
@@ -1316,8 +1327,11 @@ def manual_boundary(T_tank, T_co2_in, m_co2_kg_min, P_co2_bar, pump_hz, m_salt_k
 
     def make_bc(P_set_Pa):
         def bc(t):
-            return {"T_tank": val("T_tank", t), "T_co2_in": val("T_co2_in", t), "m_co2": val("m_co2", t) / 60.0,
-                    "dP_co2": val("P", t) * 1e5 - P_set_Pa, "hz": val("hz", t), "m_salt": m_salt(t)}
+            out = {"T_tank": val("T_tank", t), "T_co2_in": val("T_co2_in", t), "m_co2": val("m_co2", t) / 60.0,
+                   "dP_co2": val("P", t) * 1e5 - P_set_Pa, "hz": val("hz", t), "m_salt": m_salt(t)}
+            if "T_furnace" in sch:
+                out["T_furnace"] = val("T_furnace", t)
+            return out
         return bc
     return make_bc, start
 

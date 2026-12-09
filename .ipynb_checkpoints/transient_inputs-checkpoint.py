@@ -32,7 +32,7 @@ Default case = start-up from idle, then a pump stop:
 # =====================================================================
 #  Run length
 # =====================================================================
-RUN_MIN = 10.0                    # length of the run [min], from t = 0
+RUN_MIN = 150.0                    # length of the run [min], from t = 0
 
 # =====================================================================
 #  Salt flow
@@ -41,22 +41,23 @@ SALT_FLOW_MODE = "pump"           # "pump"  = salt flow from IN_PUMP_HZ and the 
                                   #           no flow while the pump cannot lift the salt (about < 7.5 Hz)
                                   # "typed" = salt flow from IN_M_SALT (like a flow controller); the pump
                                   #           curve is not used and IN_PUMP_HZ only sets up the model
-IN_PUMP_HZ = [(0, 0.0), (1, 30.0), (2, 50.0), (10, 50.0), (10, 0.0)]   # pump (VFD) speed [Hz]; 0 = off
+IN_PUMP_HZ = [(0, 0.0), (1, 30.0), (2, 50.0), (150, 50.0), (150, 0.0)]   # pump (VFD) speed [Hz]; 0 = off
 
 # =====================================================================
 #  Tank (salt entering the pump)
 # =====================================================================
-TANK_MODEL = "input"              # "mixed" = the tank temperature is computed: one well-mixed box of salt;
-                                  #           the salt returning from the loop mixes in, the furnace adds heat,
-                                  #           the tank loses heat; salt that drains back mixes in too
+TANK_MODEL = "mixed"              # "mixed" = the tank temperature is computed: one well-mixed box of salt
+                                  #           (+ tank steel); the salt returning from the loop mixes in, the
+                                  #           furnace heats it through the tank wall, salt that drains back mixes in
                                   # "input" = the tank temperature follows IN_T_TANK
 IN_T_TANK = [(0, 325.98)]         # "input": tank salt T [°C];  "mixed": start value only
 
-# Furnace on the tank ("mixed" only). CHECK these against the rig: furnace rating and controller set point.
-FURNACE_SET_C   = 550.0           # furnace set temperature [°C]
-FURNACE_MAX_W   = 10000.0         # furnace maximum power [W]   (PLACEHOLDER: rig value needed)
-FURNACE_BAND_K  = 5.0             # proportional band [K]: full power below set - band/2, off above set + band/2
-TANK_UA_W_K     = 0.0             # tank heat loss to the room [W/K]  (PLACEHOLDER: 0 = no tank loss)
+# Furnace around the tank ("mixed" only): heat into the salt = FURNACE_UA_W_K * (T_furnace - T_tank)
+IN_T_FURNACE   = [(0, 500.0)]     # furnace temperature [°C] (11/20 log: 400-525 °C while testing)
+FURNACE_UA_W_K = 6.2              # furnace -> salt conductance [W/K]: from the 11/20 heat-up 11:05-11:40
+                                  # (pump off; bath +1 K/min with the furnace 172 K hotter; 35 kg salt + 10 kJ/K steel)
+TANK_STEEL_J_K = 10000.0          # heat capacity of the tank steel [J/K] (ESTIMATE: about 20 kg of steel)
+TANK_UA_W_K    = 0.0              # extra tank loss to the room [W/K] (0: the fitted FURNACE_UA is already net of it)
 
 # =====================================================================
 #  sCO2 side
