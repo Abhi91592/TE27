@@ -49,8 +49,11 @@ class HitecSalt:
     @staticmethod
     def mu(T):
         """Dynamic viscosity [Pa·s]."""
+        # Table 2 polynomial (same as the CFD); T in K. Fit valid from about 252 °C (V1 at ~230 °C:
+        # slight extrapolation). Old exponential form: np.exp(-4.343 - 2.0143*(np.log(T_K - 273.0) - 5.011))
         T_K = np.asarray(T, float) + 273.15
-        return np.exp(-4.343 - 2.0143 * (np.log(T_K - 273.0) - 5.011))
+        return (0.1940565 - 1.015192e-3 * T_K + 2.050742e-6 * T_K**2
+                - 1.872964e-9 * T_K**3 + 6.485807e-13 * T_K**4)
 
     @staticmethod
     def cp(T):
