@@ -340,9 +340,8 @@ items += [
     L("lbl_hx", (462, 242), ["HX-1 salt-to-sCO2", "tube-in-tube"], anchor="start"),
     Instrument("TC-2", (300, 228), (300, Y_HXI), r=R),
     Instrument("TC-3", (530, 355), (530, 405), r=R),
-    Instrument("PT-1", (600, 355), (600, 405), r=R),
+    Instrument("PT-1", (730, 345), (730, 405), r=R),
     Instrument("TC-4", (480, 180), (400, 180), r=R),
-    Instrument("PT-2", (580, 180), (580, Y_TOP), r=R),
     L("lbl_sin", (178, 525), ["Salt in"], anchor="end"),
     L("lbl_sout", (458, 510), ["Salt out"], anchor="end"),
 ]
